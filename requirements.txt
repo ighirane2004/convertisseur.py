@@ -1,0 +1,10 @@
+streamlit
+google-genai
+python-dotenv
+python-docx
+numpy
+pdf2docx
+pypandoc-binary
+pypdf
+pypdfium2
+Pillow
