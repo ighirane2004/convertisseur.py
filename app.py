@@ -395,8 +395,7 @@ if uploaded_file is not None:
               sub_io = io.BytesIO()
               writer.write(sub_io)
               sub_pdf_bytes = sub_io.getvalue()
-
-                            response = client.models.generate_content(
+              response = client.models.generate_content(
                   model="gemini-3.5-flash-lite",
                   contents=[
 
