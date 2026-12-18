@@ -3,15 +3,15 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from docx import Document
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt, RGBColor
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from lxml import etree
 import numpy as np
 from pdf2docx import Converter
 import pypandoc
@@ -273,15 +273,12 @@ def format_images_in_docx(
 ):
     """Redimensionne les images et passe l'habillage en 'Encadré' (Square) à droite/gauche."""
     doc = Document(docx_path)
-    ns_wp = "[http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing](http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing)"
-    ns_a = "[http://schemas.openxmlformats.org/drawingml/2006/main](http://schemas.openxmlformats.org/drawingml/2006/main)"
-
     EMU_PER_CM = 360000
     max_w = int(max_width_cm * EMU_PER_CM)
     max_h = int(max_height_cm * EMU_PER_CM)
 
     for inline in doc._element.xpath(".//wp:inline"):
-        extent = inline.find(f"{{{ns_wp}}}extent")
+        extent = inline.find(qn("wp:extent"))
         if extent is not None:
             cx = int(extent.get("cx"))
             cy = int(extent.get("cy"))
@@ -296,31 +293,30 @@ def format_images_in_docx(
                 xfrm_ext[0].set("cx", str(new_cx))
                 xfrm_ext[0].set("cy", str(new_cy))
 
-        anchor_xml = f"""
-        <wp:anchor xmlns:wp="{ns_wp}" distT="63500" distB="63500" distL="114300" distR="114300"
-                   simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0"
-                   layoutInCell="1" allowOverlap="0">
-            <wp:simplePos x="0" y="0"/>
-            <wp:positionH relativeFrom="margin">
-                <wp:align>{align}</wp:align>
-            </wp:positionH>
-            <wp:positionV relativeFrom="paragraph">
-                <wp:posOffset>0</wp:posOffset>
-            </wp:positionV>
-            <wp:wrapSquare wrapText="bothSides"/>
-        </wp:anchor>
-        """
-        anchor = etree.fromstring(anchor_xml)
+        anchor = parse_xml(
+            f'<wp:anchor {nsdecls("wp")} distT="63500" distB="63500" distL="114300" distR="114300"'
+            f' simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0"'
+            f' layoutInCell="1" allowOverlap="0">'
+            f'  <wp:simplePos x="0" y="0"/>'
+            f'  <wp:positionH relativeFrom="margin"><wp:align>{align}</wp:align></wp:positionH>'
+            f'  <wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+            f'</wp:anchor>'
+        )
 
-        for child in list(inline):
-            if child.tag in (
-                f"{{{ns_wp}}}extent",
-                f"{{{ns_wp}}}effectExtent",
-                f"{{{ns_wp}}}docPr",
-                f"{{{ns_wp}}}cNvGraphicFramePr",
-                f"{{{ns_a}}}graphic",
-            ):
-                anchor.append(child)
+        # Ordre strict imposé par Word : extent -> effectExtent -> wrapSquare -> docPr -> cNvGraphicFramePr -> graphic
+        for tag in ("wp:extent", "wp:effectExtent"):
+            el = inline.find(qn(tag))
+            if el is not None:
+                anchor.append(el)
+
+        anchor.append(
+            parse_xml(f'<wp:wrapSquare {nsdecls("wp")} wrapText="bothSides"/>')
+        )
+
+        for tag in ("wp:docPr", "wp:cNvGraphicFramePr", "a:graphic"):
+            el = inline.find(qn(tag))
+            if el is not None:
+                anchor.append(el)
 
         inline.getparent().replace(inline, anchor)
 
@@ -443,33 +439,60 @@ if uploaded_file is not None:
                             writer.write(sub_io)
                             sub_pdf_bytes = sub_io.getvalue()
 
-                            response = client.models.generate_content(
-                                model="gemini-3.5-flash-lite",
-                                contents=[
-                                    types.Part.from_bytes(
-                                        data=sub_pdf_bytes, mime_type="application/pdf"
-                                    ),
-                                    (
-                                        f"Transcris intégralement ces {len(batch_indices)} pages."
-                                        " Pour chaque schéma encadré, utilise les bords"
-                                        " exacts du cadre noir sans inclure aucun texte"
-                                        " extérieur, avec page=1 pour la première page de ce"
-                                        " lot et page=2 pour la seconde."
-                                    ),
-                                ],
-                                config=types.GenerateContentConfig(
-                                    system_instruction=SYSTEM_PROMPT, temperature=0.1
-                                ),
-                            )
+                            response = None
+                            max_tentatives = 3
+                            for tentative in range(1, max_tentatives + 1):
+                                try:
+                                    response = client.models.generate_content(
+                                        model="gemini-3.5-flash-lite",
+                                        contents=[
+                                            types.Part.from_bytes(
+                                                data=sub_pdf_bytes,
+                                                mime_type="application/pdf",
+                                            ),
+                                            (
+                                                f"Transcris intégralement ces {len(batch_indices)} pages."
+                                                " Pour chaque schéma encadré, utilise les bords"
+                                                " exacts du cadre noir sans inclure aucun texte"
+                                                " extérieur, avec page=1 pour la première page de ce"
+                                                " lot et page=2 pour la seconde."
+                                            ),
+                                        ],
+                                        config=types.GenerateContentConfig(
+                                            system_instruction=SYSTEM_PROMPT,
+                                            temperature=0.1,
+                                        ),
+                                    )
+                                    break
+                                except Exception as api_err:
+                                    err_msg = str(api_err)
+                                    is_temp_error = any(
+                                        code in err_msg
+                                        for code in (
+                                            "503",
+                                            "UNAVAILABLE",
+                                            "429",
+                                            "RESOURCE_EXHAUSTED",
+                                        )
+                                    )
+                                    if is_temp_error and tentative < max_tentatives:
+                                        attente = 5 * tentative
+                                        st.toast(
+                                            f"⏳ Serveur Gemini occupé (lot {current_batch}/{total_batches}). "
+                                            f"Nouvelle tentative {tentative + 1}/{max_tentatives} dans {attente}s..."
+                                        )
+                                        time.sleep(attente)
+                                    else:
+                                        raise api_err
 
                             def shift_page_num(m, offset=page_offset):
                                 local_p = int(m.group(1))
                                 real_p = local_p + offset
                                 return f"[[FIGURE: page={real_p}, box=["
 
-                            if not response.text:
+                            if not response or not response.text:
                                 raison = "Inconnue"
-                                if response.candidates:
+                                if response and response.candidates:
                                     raison = response.candidates[0].finish_reason
                                 pages_bloquees = [idx + 1 for idx in batch_indices]
                                 st.warning(
